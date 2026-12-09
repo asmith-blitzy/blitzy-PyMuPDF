@@ -245,10 +245,9 @@ def test_pipcl_run_argv():
         import pipcl
     finally:
         del sys.path[0]
-    # Called through a local name because the security census of shell
-    # launches greps tracked files for literal `pipcl.run` calls and `run`
-    # aliases, and expects only the files that build or ship PyMuPDF. The one
-    # string command below is a constant.
+    # Use a local name to keep this file out of the fixed lexical census of
+    # shell-launch candidates. It greps tracked files for literal `pipcl.run`
+    # calls and `run` aliases. The string command below is a constant.
     pipcl_run = pipcl.run
 
     code = 'import os, sys; print(os.getcwd()); print(repr(sys.argv[1:]))'
@@ -256,17 +255,27 @@ def test_pipcl_run_argv():
     args = ['a;b', '$HOME', '%PATH%']
     argv = [sys.executable, '-c', code, *args]
     cwd = os.path.join(root, 'tests')
+    # If a shell expands the sentinels, it can only show inert values.
+    env = {'HOME': 'inert-probe-home', 'PATH': 'inert-probe-path'}
+    if os.name == 'nt' and 'SYSTEMROOT' in os.environ:
+        env['SYSTEMROOT'] = os.environ['SYSTEMROOT']
 
     def check(out):
         # The child's buffered stdout comes last; anything merged in earlier
         # from stderr is ignored.
         lines = out.splitlines()
-        assert len(lines) >= 2, out
-        assert os.path.normcase(os.path.realpath(lines[-2])) == os.path.normcase(os.path.realpath(cwd)), out
-        assert lines[-1] == repr(args), out
+        # Keep captured text out of pytest's assertion diagnostics.
+        line_count = len(lines)
+        assert line_count >= 2, 'Expected cwd and argv on separate lines'
+        reported_cwd = os.path.normcase(os.path.realpath(lines[-2]))
+        expected_cwd = os.path.normcase(os.path.realpath(cwd))
+        cwd_matches = reported_cwd == expected_cwd
+        assert cwd_matches, f'Expected cwd {cwd!r}'
+        args_match = lines[-1] == repr(args)
+        assert args_match, f'Expected argv {args!r}'
 
-    check(pipcl_run(argv, cwd=cwd, capture=1))
-    check(pipcl_run(argv, cwd=cwd, capture=1, prefix='argv: '))
+    check(pipcl_run(argv, cwd=cwd, capture=1, env=env))
+    check(pipcl_run(argv, cwd=cwd, capture=1, prefix='argv: ', env=env))
 
     out = pipcl_run('echo one && echo two', capture=1)
     assert out.split() == ['one', 'two'], out

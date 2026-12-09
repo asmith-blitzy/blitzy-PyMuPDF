@@ -2288,19 +2288,23 @@ def run(
             spaces; otherwise each line is terminated by a backslash character.
 
             A list or tuple is the program followed by its arguments, one item
-            per argument. It is run directly with `shell=False`, so nothing is
-            parsed by a shell, and the line processing above is not applied.
+            per argument, without the line processing above. Python starts no
+            shell (`shell=False`), so a direct executable's arguments are not
+            parsed by a shell. On Windows, a `.bat` or `.cmd` program may
+            still be run through the system shell.
 
-            We raise `TypeError` for any other type of `command` or for a
-            list/tuple containing a non-string, and `ValueError` for an empty
-            list/tuple, before running anything.
+            A non-string command that is not a list/tuple, or a non-string
+            item, raises `TypeError` before logging or running the command.
+            The error reports the invalid type and, for an item, its index.
+            An empty list/tuple raises `ValueError` before logging or running.
         capture:
             If true, we include the command's output in our return value.
         check:
             If true we raise an exception on error; otherwise we include the
             command's returncode in our return value.
         verbose:
-            If true we show the command.
+            If true we show the command. For a string command only,
+            `env_extra` items are also shown.
         env:
             None or dict to use instead of <os.environ>.
         env_extra:
@@ -2318,10 +2322,10 @@ def run(
               and writing it to stdout with <prefix>.
             * We do not support <timeout>, which must be None.
         cwd:
-            None or the directory in which to run the command; passed directly
-            to `subprocess`. Applies to both forms of `command`. For a
-            list/tuple `command`, the logged command is shown prefixed with
-            `cd <cwd> && `.
+            None or the directory in which to run the command, as accepted by
+            `subprocess` (str, bytes or path-like). It is passed unchanged for
+            either form. If supplied for a list/tuple command, it is decoded
+            and quoted in the `cd <cwd> && ` log prefix.
     Returns:
         check capture   Return
         --------------------------
@@ -2340,33 +2344,44 @@ def run(
         shell = True
         lines = _command_lines( command)
     elif isinstance(command, (list, tuple)):
-        for arg in command:
+        # Validate the same snapshot we display and run.
+        command2 = list(command)
+        for i, arg in enumerate(command2):
             if not isinstance(arg, str):
-                raise TypeError(f'command list/tuple items must be str, not {type(arg).__name__}: {arg!r}')
-        if not command:
+                raise TypeError(
+                        f'command list/tuple item {i} must be str, '
+                        f'not {type(arg).__name__}.'
+                        )
+        if not command2:
             # Rejected here because subprocess would fail with an IndexError
             # that does not say the command was empty.
             raise ValueError('command list/tuple must not be empty.')
         shell = False
-        command2 = list(command)
-        # Display only; quoted for this platform's shell so the logged text can
-        # be copied, but it is never executed.
-        if windows():
-            display = subprocess.list2cmdline(command2)
-            if cwd is not None:
-                display = f'cd {subprocess.list2cmdline([cwd])} && {display}'
-        else:
-            display = shlex.join(command2)
-            if cwd is not None:
-                display = f'cd {shlex.quote(cwd)} && {display}'
-        lines = [display]
     else:
-        raise TypeError(f'command must be a str or a list/tuple of str, not {type(command).__name__}: {command!r}')
+        raise TypeError(
+                'command must be a str or a list/tuple of str, '
+                f'not {type(command).__name__}.'
+                )
     if verbose:
         text = f'Running:'
-        nl = '\n    '
-        text += f' {nl.join(lines)}'
-        if env_extra:
+        if shell:
+            nl = '\n    '
+            text += f' {nl.join(lines)}'
+        else:
+            # Diagnostic text uses this platform's argument quoting. It is
+            # not a command to paste into a shell and is never executed.
+            if windows():
+                display = subprocess.list2cmdline(command2)
+                if cwd is not None:
+                    cwd_text = subprocess.list2cmdline([os.fsdecode(cwd)])
+                    display = f'cd {cwd_text} && {display}'
+            else:
+                display = shlex.join(command2)
+                if cwd is not None:
+                    cwd_text = shlex.quote(os.fsdecode(cwd))
+                    display = f'cd {cwd_text} && {display}'
+            text += f' {display}'
+        if shell and env_extra:
             text += f'\nwith:\n'
             for k in sorted(env_extra.keys()):
                 text += f'    {k}={shlex.quote(env_extra[k])}\n'

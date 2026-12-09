@@ -182,17 +182,17 @@ Environmental variables:
 
     PYMUPDF_SETUP_SWIG
         If set, we use this instead of `swig`.
-        
+
         For the SWIG version check it names a single executable: one pair of
         enclosing quotes is removed and the value is never split into words.
-        
+
         On Windows the version check only runs a .exe (.exe is appended if
         there is no extension). A value with a directory part names that
         file; otherwise we use the first match in the PATH directories. The
         current directory and PATHEXT are not used. Other extensions such as
         .bat or .cmd, and names that cannot be found, are errors that fail the
         build.
-        
+
         It is also passed unchanged as `--swig` to MuPDF's
         `scripts/mupdfwrap.py` and used by the extension build.
     
@@ -320,24 +320,30 @@ def _swig_program(value):
         raise Exception(f'PYMUPDF_SETUP_SWIG must name a .exe on Windows: {value!r}')
     if not ext:
         value += '.exe'
-    if os.path.dirname(value):
+    has_directory = bool(os.path.dirname(value))
+    if has_directory:
         candidates = [value]
     else:
         candidates = list()
         for d in os.environ.get('PATH', '').split(os.pathsep):
-            if len(d) >= 2 and d[0] == d[-1] == '"':
+            if len(d) >= 2 and d[0] == d[-1] and d[0] in ('"', "'"):
                 d = d[1:-1]
             if d:
                 candidates.append(os.path.join(d, value))
     for candidate in candidates:
         if os.path.isfile(candidate):
             return os.path.abspath(candidate)
-    raise Exception(f'Cannot find SWIG executable {value!r}, looked for: {candidates!r}')
+    if has_directory:
+        raise Exception(f'Cannot find SWIG executable {value!r}.')
+    raise Exception(
+            f'Cannot find SWIG executable {value!r} in any of the '
+            f'{len(candidates)} PATH directories searched.'
+            )
 
 
 def _git_get_branch( directory):
     argv = ['git', 'branch', '--show-current']
-    log( f'Running: cd {_command_text([directory])} && {_command_text(argv)}')
+    log( f'Running: cd {_command_text([os.fsdecode(directory)])} && {_command_text(argv)}')
     try:
         p = subprocess.run(
                 argv,
@@ -559,7 +565,7 @@ def get_mupdf_internal(out, location=None, local_tgz=None):
         # Show sha of checkout. This is informational only, so failure to run
         # git, or git failing, does not stop the build.
         argv = ['git', 'show', '--no-patch', '--pretty=oneline']
-        log(f'Running: cd {_command_text([local_dir])} && {_command_text(argv)}')
+        pipcl.log1(f'Running: cd {_command_text([local_dir])} && {_command_text(argv)}')
         try:
             cp = subprocess.run(
                     argv,
@@ -853,7 +859,15 @@ def build():
     text += f'pymupdf_git_branch = {branch!r}\n'
     text += f'swig_version = {swig_version!r}\n'
     text += f'swig_version_tuple = {swig_version_tuple!r}\n'
-    log(f'_build.py is:\n{textwrap.indent(text, "    ")}')
+    summary = text
+    if pipcl.windows() and diff:
+        # Keep the patch in the wheel, not in native Windows build logs.
+        summary = '\n'.join(
+            f'pymupdf_git_diff = <{len(diff)} characters, not shown>'
+            if line.startswith('pymupdf_git_diff = ') else line
+            for line in text.split('\n')
+        )
+    log(f'_build.py is:\n{textwrap.indent(summary, "    ")}')
     add('p', text.encode(), f'{to_dir}/_build.py')
     
     # Add single README file.
@@ -960,12 +974,18 @@ def build_mupdf_windows(
     argv += ['--devenv', devenv]
     argv += ['all']
     # For display only.
-    command = f'cd {_command_text([mupdf_local])} && {_command_text(argv)}'
+    command = f'cd {_command_text([os.fsdecode(mupdf_local)])} && {_command_text(argv)}'
+    # On Cygwin, keep the wrapper's inherited PWD in sync as cd would.
+    run_env = None
+    if platform.system().startswith('CYGWIN'):
+        run_env = dict(os.environ)
+        if 'PWD' in run_env:
+            run_env['PWD'] = mupdf_local
     if os.environ.get( 'PYMUPDF_SETUP_MUPDF_REBUILD') == '0':
         log( f'PYMUPDF_SETUP_MUPDF_REBUILD is "0" so not building MuPDF; would have run: {command}')
     else:
         log( f'Building MuPDF by running: {command}')
-        subprocess.run( argv, cwd=mupdf_local, shell=False, check=True)
+        subprocess.run( argv, cwd=mupdf_local, env=run_env, shell=False, check=True)
         log( f'Finished building mupdf.')
     
     return windows_build_dir
@@ -1143,16 +1163,16 @@ def build_mupdf_unix(
         argv += ['all']
     else:
         argv += ['m01']    # No need for C++/Python bindings.
-    
+
     # The variables in `env` are passed only to mupdfwrap.py, whose PWD is
     # updated to match its working directory as `cd` would have done.
     run_env = dict(os.environ)
     run_env.update(env)
     if 'PWD' in run_env:
         run_env['PWD'] = mupdf_local
-    
+
     # For display only: the equivalent shell command.
-    command = f'cd {shlex.quote(mupdf_local)} &&'
+    command = f'cd {shlex.quote(os.fsdecode(mupdf_local))} &&'
     for n, v in env.items():
         command += f' {n}={shlex.quote(v)}'
     command += f' {shlex.join(argv)}'
