@@ -2309,14 +2309,11 @@ def run(
             `subprocess.CalledProcessError`. If false, we include the exit
             status in our return value.
 
-            Regardless of <check>, invalid commands still raise `TypeError` or
-            `ValueError` as described under <command>. If either launcher
-            cannot start the program or use <cwd>, an `OSError` subclass such
-            as `FileNotFoundError` or `PermissionError` propagates. Without
-            <prefix>, a timeout still raises `subprocess.TimeoutExpired`.
-            For a string command, Python starts a shell. If the shell cannot
-            find a program, that is not a launcher error; <check> applies
-            only to the shell's final exit status.
+            If either launcher cannot start the program or use <cwd>, an
+            `OSError` subclass such as `FileNotFoundError` or
+            `PermissionError` propagates. If the shell cannot find a program
+            in a string command, that is not a launcher error; <check>
+            applies only to the shell's final exit status.
         verbose:
             `log1()` prints the diagnostic `Running:` message only if this
             argument is true and pipcl's verbosity level (`verbose()`) is at
@@ -2326,9 +2323,8 @@ def run(
 
             For a string command, the message shows the retained lines and,
             if <env_extra> is nonempty, a `with:` block listing its items.
-            Only string commands show that block.
 
-            For a list or tuple, it formats argv with
+            For a list or tuple, it omits that block and formats argv with
             `subprocess.list2cmdline(argv)` on native Windows or
             `shlex.join(argv)` elsewhere. If <cwd> is supplied, it prepends
             `cd <cwd> && `, with <cwd> decoded using `os.fsdecode()` and
@@ -2352,11 +2348,9 @@ def run(
         prefix:
             String prefix for each line of output.
 
-            If true:
-            * We use `subprocess.Popen()` with stdout=subprocess.PIPE and
-              stderr=subprocess.STDOUT, repeatedly reading the command's
-              output and writing it to stdout with <prefix>.
-            * We do not support <timeout>, which must be None.
+            If true, we use `subprocess.Popen()` with stdout=subprocess.PIPE
+            and stderr=subprocess.STDOUT, repeatedly reading the command's
+            output and writing it to stdout with <prefix>.
         encoding:
             Encoding used to decode output read with <capture> or <prefix>.
             A nonempty <encoding> or <errors> name enables text mode.
@@ -2400,10 +2394,7 @@ def run(
                         f'not {type(arg).__name__}.'
                         )
         if not command2:
-            # Argv must name a program. On POSIX, subprocess raises
-            # IndexError when it indexes args[0]; native Windows serializes
-            # the list with list2cmdline instead. Raise one explicit error
-            # on every platform before logging or launching.
+            # Reject missing program names consistently across platforms.
             raise ValueError('command list/tuple must not be empty.')
         shell = False
     else:
