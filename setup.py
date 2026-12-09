@@ -181,20 +181,33 @@ Environmental variables:
         Any other prefix is an error.
 
     PYMUPDF_SETUP_SWIG
-        If set, we use this instead of `swig`.
+        The SWIG version probe uses `swig` if this variable is unset or empty.
+        A nonempty value overrides it. The probe removes one matching pair of
+        enclosing single or double quotes and treats the result as one
+        executable name or path, without splitting it into words. The dequoted
+        value is used unchanged on Cygwin and all other platforms except native
+        Windows.
 
-        For the SWIG version check it names a single executable: one pair of
-        enclosing quotes is removed and the value is never split into words.
+        On native Windows, the probe accepts only `.exe` (case-insensitive)
+        and appends `.exe` if there is no extension. A value with a directory
+        part names the file directly. For a bare name, the probe searches only
+        `PATH`, in order, removing one matching pair of enclosing quotes from
+        each entry and skipping empty entries. Relative paths and relative
+        `PATH` entries resolve from the build's current directory, but there
+        is no implicit current-directory search for a bare name. `PATHEXT` is
+        not used. The probe launches the first existing file by its absolute
+        path.
 
-        On Windows the version check only runs a .exe (.exe is appended if
-        there is no extension). A value with a directory part names that
-        file; otherwise we use the first match in the PATH directories. The
-        current directory and PATHEXT are not used. Other extensions such as
-        .bat or .cmd, and names that cannot be found, are errors that fail the
-        build.
+        Other extensions such as `.bat` and `.cmd`, or values that cannot be
+        resolved, are errors that fail the build on native Windows at the
+        version probe. This happens before the probe launches anything and
+        after any applicable MuPDF and extension builds have already run.
 
-        It is also passed unchanged as `--swig` to MuPDF's
-        `scripts/mupdfwrap.py` and used by the extension build.
+        When the Unix MuPDF build runs `scripts/mupdfwrap.py`, it passes a
+        nonempty setting unchanged as `--swig`. The native Windows and Cygwin
+        MuPDF builds do not pass `--swig`. The extension build, when run,
+        receives the raw setting and defaults to `swig` if it is unset or
+        empty. The probe's normalization does not affect either build.
     
     WDEV_VS_YEAR
         If set, we use as Visual Studio year, for example '2019' or '2022'.
@@ -299,17 +312,21 @@ def _command_text(argv):
 
 def _swig_program(value):
     '''
-    Returns the program to run for the SWIG version check, from
-    PYMUPDF_SETUP_SWIG or 'swig'.
+    Returns the executable name or path for the SWIG version probe.
 
-    One pair of enclosing quotes is removed and `value` is never split into
-    words.
+    Removes one matching pair of enclosing single or double quotes without
+    splitting `value` into words. The dequoted value is returned unchanged on
+    Cygwin and all other platforms except native Windows.
 
-    On Windows we only return the absolute path of an existing .exe, so that a
-    .bat or .cmd file is never started through cmd.exe. A name without a
-    directory part is looked for only in the PATH directories, in order; the
-    current directory and PATHEXT are not used. We raise an exception if
-    `value` has another extension or cannot be found.
+    On native Windows, accepts only `.exe` (case-insensitive) and appends
+    `.exe` if there is no extension. A value with a directory part names the
+    file directly. A bare name is looked up only in `PATH`, in order, removing
+    one matching pair of enclosing quotes from each entry and skipping empty
+    entries. Relative paths and relative `PATH` entries resolve from the
+    build's current directory, but there is no implicit current-directory
+    search for a bare name and `PATHEXT` is not used. Returns the absolute
+    path of the first existing file. Raises an exception for other extensions
+    or if no file is found.
     '''
     if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
         value = value[1:-1]
@@ -958,8 +975,9 @@ def build_mupdf_windows(
     if os.environ.get('PYMUPDF_SETUP_MUPDF_VS_UPGRADE') == '1':
         argv += ['--vs-upgrade', '1']
         
-    # Enclosing quotes are stripped so that the path is a single argv element,
-    # which subprocess quotes for the command line.
+    # Strip enclosing quotes so they are not part of the path, then add the
+    # path as one argv element that subprocess quotes as needed for the
+    # command line on native Windows.
     #
     if len(devenv) >= 2:
         for q in '"', "'":
@@ -1164,14 +1182,15 @@ def build_mupdf_unix(
     else:
         argv += ['m01']    # No need for C++/Python bindings.
 
-    # The variables in `env` are passed only to mupdfwrap.py, whose PWD is
-    # updated to match its working directory as `cd` would have done.
+    # The variables in `env` go only to mupdfwrap.py. Set PWD to the wrapper's
+    # working directory only if PWD is inherited, as `cd` would have done.
     run_env = dict(os.environ)
     run_env.update(env)
     if 'PWD' in run_env:
         run_env['PWD'] = mupdf_local
 
-    # For display only: the equivalent shell command.
+    # Shell-style illustration for display only, never executed. The actual
+    # listing inherits the parent's environment, including PWD.
     command = f'cd {shlex.quote(os.fsdecode(mupdf_local))} &&'
     for n, v in env.items():
         command += f' {n}={shlex.quote(v)}'
