@@ -182,6 +182,19 @@ Environmental variables:
 
     PYMUPDF_SETUP_SWIG
         If set, we use this instead of `swig`.
+        
+        For the SWIG version check it names a single executable: one pair of
+        enclosing quotes is removed and the value is never split into words.
+        
+        On Windows the version check only runs a .exe (.exe is appended if
+        there is no extension). A value with a directory part names that
+        file; otherwise we use the first match in the PATH directories. The
+        current directory and PATHEXT are not used. Other extensions such as
+        .bat or .cmd, and names that cannot be found, are errors that fail the
+        build.
+        
+        It is also passed unchanged as `--swig` to MuPDF's
+        `scripts/mupdfwrap.py` and used by the extension build.
     
     WDEV_VS_YEAR
         If set, we use as Visual Studio year, for example '2019' or '2022'.
@@ -277,16 +290,66 @@ def _fs_remove(path):
     assert not os.path.exists( path)
 
 
+def _command_text(argv):
+    '''Returns `argv` as quoted text for logs; the text is never executed.'''
+    if pipcl.windows():
+        return subprocess.list2cmdline(argv)
+    return shlex.join(argv)
+
+
+def _swig_program(value):
+    '''
+    Returns the program to run for the SWIG version check, from
+    PYMUPDF_SETUP_SWIG or 'swig'.
+
+    One pair of enclosing quotes is removed and `value` is never split into
+    words.
+
+    On Windows we only return the absolute path of an existing .exe, so that a
+    .bat or .cmd file is never started through cmd.exe. A name without a
+    directory part is looked for only in the PATH directories, in order; the
+    current directory and PATHEXT are not used. We raise an exception if
+    `value` has another extension or cannot be found.
+    '''
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        value = value[1:-1]
+    if not pipcl.windows():
+        return value
+    ext = os.path.splitext(value)[1].lower()
+    if ext not in ('', '.exe'):
+        raise Exception(f'PYMUPDF_SETUP_SWIG must name a .exe on Windows: {value!r}')
+    if not ext:
+        value += '.exe'
+    if os.path.dirname(value):
+        candidates = [value]
+    else:
+        candidates = list()
+        for d in os.environ.get('PATH', '').split(os.pathsep):
+            if len(d) >= 2 and d[0] == d[-1] == '"':
+                d = d[1:-1]
+            if d:
+                candidates.append(os.path.join(d, value))
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+    raise Exception(f'Cannot find SWIG executable {value!r}, looked for: {candidates!r}')
+
+
 def _git_get_branch( directory):
-    command = f'cd {directory} && git branch --show-current'
-    log( f'Running: {command}')
-    p = subprocess.run(
-            command,
-            shell=True,
-            check=False,
-            text=True,
-            stdout=subprocess.PIPE,
-            )
+    argv = ['git', 'branch', '--show-current']
+    log( f'Running: cd {_command_text([directory])} && {_command_text(argv)}')
+    try:
+        p = subprocess.run(
+                argv,
+                cwd=directory,
+                shell=False,
+                check=False,
+                text=True,
+                stdout=subprocess.PIPE,
+                )
+    except OSError as e:
+        log( f'Failed to run git: {e}')
+        return None
     ret = None
     if p.returncode == 0:
         ret = p.stdout.strip()
@@ -374,23 +437,46 @@ def git_info( directory):
         Root of git checkout.
     '''
     sha, comment, diff, branch = '', '', '', ''
-    cp = subprocess.run(
-            f'cd {directory} && (PAGER= git show --pretty=oneline|head -n 1 && git diff)',
-            capture_output=1,
-            shell=1,
-            text=1,
-            )
-    if cp.returncode == 0:
-        sha, _ = cp.stdout.split(' ', 1)
-        comment, diff = _.split('\n', 1)
-    cp = subprocess.run(
-            f'cd {directory} && git rev-parse --abbrev-ref HEAD',
-            capture_output=1,
-            shell=1,
-            text=1,
-            )
-    if cp.returncode == 0:
-        branch = cp.stdout.strip()
+    try:
+        show_cp = subprocess.run(
+                ['git', 'show', '--no-patch', '--pretty=oneline'],
+                cwd=directory,
+                env=dict(os.environ, PAGER=''),
+                capture_output=1,
+                shell=False,
+                text=1,
+                )
+        diff_cp = subprocess.run(
+                ['git', 'diff'],
+                cwd=directory,
+                capture_output=1,
+                shell=False,
+                text=1,
+                )
+    except OSError as e:
+        log(f'git_info(): failed to run git in directory={directory!r}: {e}')
+    else:
+        # Equivalent to `git show --pretty=oneline | head -n 1 && git diff`:
+        # only `git diff`'s status counts, and we use the first line of `git
+        # show` including its newline.
+        if diff_cp.returncode == 0:
+            first, nl, _ = show_cp.stdout.partition('\n')
+            text = first + nl + diff_cp.stdout
+            sha, _ = text.split(' ', 1)
+            comment, diff = _.split('\n', 1)
+    try:
+        cp = subprocess.run(
+                ['git', 'rev-parse', '--abbrev-ref', 'HEAD'],
+                cwd=directory,
+                capture_output=1,
+                shell=False,
+                text=1,
+                )
+    except OSError as e:
+        log(f'git_info(): failed to run git in directory={directory!r}: {e}')
+    else:
+        if cp.returncode == 0:
+            branch = cp.stdout.strip()
     log(f'git_info(): directory={directory!r} returning branch={branch!r} sha={sha!r} comment={comment!r}')
     return sha, comment, diff, branch
 
@@ -414,17 +500,17 @@ def git_patch(directory, patch, hard=False):
         f.write(patch)
     log(f'Using patch file: {path}')
     if hard:
-        run(f'cd {directory} && git checkout .')
-        run(f'cd {directory} && git apply {path}')
+        run(['git', 'checkout', '.'], cwd=directory)
+        run(['git', 'apply', path], cwd=directory)
         log(f'Have applied patch in {directory}.')
     else:
-        e = run( f'cd {directory} && git apply --check --reverse {path}', check=0)
+        e = run(['git', 'apply', '--check', '--reverse', path], cwd=directory, check=0)
         if e == 0:
             log(f'Not patching {directory} because already patched.')
         else:
-            run(f'cd {directory} && git apply {path}')
+            run(['git', 'apply', path], cwd=directory)
             log(f'Have applied patch in {directory}.')
-    run(f'cd {directory} && git diff')
+    run(['git', 'diff'], cwd=directory)
 
 
 mupdf_tgz = os.path.abspath( f'{__file__}/../mupdf.tgz')
@@ -470,12 +556,28 @@ def get_mupdf_internal(out, location=None, local_tgz=None):
         local_dir = 'mupdf-git'
         pipcl.git_get(local_dir, text=location, remote='https://github.com/ArtifexSoftware/mupdf.git')
         
-        # Show sha of checkout.
-        run(
-                f'cd {local_dir} && git show --pretty=oneline|head -n 1',
-                check = False,
-                prefix = 'mupdf git id: ',
-                )
+        # Show sha of checkout. This is informational only, so failure to run
+        # git, or git failing, does not stop the build.
+        argv = ['git', 'show', '--no-patch', '--pretty=oneline']
+        log(f'Running: cd {_command_text([local_dir])} && {_command_text(argv)}')
+        try:
+            cp = subprocess.run(
+                    argv,
+                    cwd=local_dir,
+                    shell=False,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    errors='backslashreplace',
+                    )
+        except OSError as e:
+            lines = [str(e)]
+        else:
+            # First line of stdout, as `head -n 1` would show, then any
+            # diagnostics.
+            lines = cp.stdout.splitlines()[:1] + cp.stderr.splitlines()
+        for line in lines:
+            print(f'mupdf git id: {line}', flush=True)
     elif '://' in location:
         # Download .tgz.
         local_tgz = os.path.basename( location)
@@ -728,8 +830,8 @@ def build():
     except Exception as e:
         log(f'Failed to get git information: {e}')
         sha, comment, diff, branch = (None, None, None, None)
-    swig = PYMUPDF_SETUP_SWIG or 'swig'
-    swig_version_text = run(f'{swig} -version', capture=1)
+    swig = _swig_program(PYMUPDF_SETUP_SWIG or 'swig')
+    swig_version_text = run([swig, '-version'], capture=1)
     m = re.search('\nSWIG Version ([^\n]+)', swig_version_text)
     log(f'{swig_version_text=}')
     assert m, f'Unrecognised {swig_version_text=}'
@@ -838,35 +940,32 @@ def build_mupdf_windows(
     if not devenv:
         devenv = 'devenv.com'
         log( f'Cannot find devenv.com in default locations, using: {devenv!r}')
-    command = f'cd "{mupdf_local}" && "{sys.executable}" ./scripts/mupdfwrap.py'
+    argv = [sys.executable, './scripts/mupdfwrap.py']
     if os.environ.get('PYMUPDF_SETUP_MUPDF_VS_UPGRADE') == '1':
-        command += ' --vs-upgrade 1'
+        argv += ['--vs-upgrade', '1']
         
-    # Would like to simply do f'... --devenv {shutil.quote(devenv)}', but
-    # it looks like if `devenv` has spaces then `shutil.quote()` puts it
-    # inside single quotes, which then appear to be ignored when run by
-    # subprocess.run().
-    #
-    # So instead we strip any enclosing quotes and the enclose with
-    # double-quotes.
+    # Enclosing quotes are stripped so that the path is a single argv element,
+    # which subprocess quotes for the command line.
     #
     if len(devenv) >= 2:
         for q in '"', "'":
             if devenv.startswith( q) and devenv.endswith( q):
                 devenv = devenv[1:-1]
-    command += f' -d {windows_build_tail}'
-    command += f' -b'
+    argv += ['-d', windows_build_tail]
+    argv += ['-b']
     if PYMUPDF_SETUP_MUPDF_REFCHECK_IF:
-        command += f' --refcheck-if "{PYMUPDF_SETUP_MUPDF_REFCHECK_IF}"'
+        argv += ['--refcheck-if', PYMUPDF_SETUP_MUPDF_REFCHECK_IF]
     if PYMUPDF_SETUP_MUPDF_TRACE_IF:
-        command += f' --trace-if "{PYMUPDF_SETUP_MUPDF_TRACE_IF}"'
-    command += f' --devenv "{devenv}"'
-    command += f' all'
+        argv += ['--trace-if', PYMUPDF_SETUP_MUPDF_TRACE_IF]
+    argv += ['--devenv', devenv]
+    argv += ['all']
+    # For display only.
+    command = f'cd {_command_text([mupdf_local])} && {_command_text(argv)}'
     if os.environ.get( 'PYMUPDF_SETUP_MUPDF_REBUILD') == '0':
         log( f'PYMUPDF_SETUP_MUPDF_REBUILD is "0" so not building MuPDF; would have run: {command}')
     else:
         log( f'Building MuPDF by running: {command}')
-        subprocess.run( command, shell=True, check=True)
+        subprocess.run( argv, cwd=mupdf_local, shell=False, check=True)
         log( f'Finished building mupdf.')
     
     return windows_build_dir
@@ -938,11 +1037,11 @@ def build_mupdf_unix(
             #   https://github.com/actions/runner-images/blob/main/images/macos/macos-13-Readme.md
             #
             log(f'Using llvm@15 clang and clang++')
-            cl15 = pipcl.run(f'brew --prefix llvm@15', capture=1)
+            cl15 = pipcl.run(['brew', '--prefix', 'llvm@15'], capture=1)
             log(f'{cl15=}')
             cl15 = cl15.strip()
-            pipcl.run(f'ls -lL {cl15}')
-            pipcl.run(f'ls -lL {cl15}/bin')
+            pipcl.run(['ls', '-lL', cl15])
+            pipcl.run(['ls', '-lL', f'{cl15}/bin'])
             cc = f'{cl15}/bin/clang'
             cxx = f'{cl15}/bin/clang++'
             env['CC'] = cc
@@ -951,8 +1050,15 @@ def build_mupdf_unix(
     # Show compiler versions.
     cc = env.get('CC', 'cc')
     cxx = env.get('CXX', 'c++')
-    pipcl.run(f'{cc} --version')
-    pipcl.run(f'{cxx} --version')
+    pipcl.run([cc, '--version'])
+    if openbsd or freebsd:
+        # env_add() appended ` c++` to any inherited CXX, which is a list of
+        # command words. So we split only the inherited value, with sh quoting
+        # rules but no expansion, and append the literal `c++`.
+        cxx_words = shlex.split(os.environ.get('CXX', '')) + ['c++']
+    else:
+        cxx_words = [cxx]
+    pipcl.run([*cxx_words, '--version'])
 
     # Add extra flags for MacOS cross-compilation, where ARCHFLAGS can be
     # '-arch arm64'.
@@ -1019,35 +1125,47 @@ def build_mupdf_unix(
     # We need MuPDF's Python bindings, so we build MuPDF with
     # `mupdf/scripts/mupdfwrap.py` instead of running `make`.
     #
-    command = f'cd {mupdf_local} &&'
-    for n, v in env.items():
-        command += f' {n}={shlex.quote(v)}'
-    command += f' {sys.executable} ./scripts/mupdfwrap.py'
+    argv = [sys.executable, './scripts/mupdfwrap.py']
     if PYMUPDF_SETUP_SWIG:
-        command += f' --swig {shlex.quote(PYMUPDF_SETUP_SWIG)}'
-    command += f' -d build/{build_prefix}{build_type} -b'
+        argv += ['--swig', PYMUPDF_SETUP_SWIG]
+    argv += ['-d', f'build/{build_prefix}{build_type}', '-b']
     if sys.implementation.name == 'graalpy':
         # Force rerun of swig.
-        pipcl.run(f'ls -l {mupdf_local}/platform/python/')
+        pipcl.run(['ls', '-l', f'{mupdf_local}/platform/python/'])
         for p in glob.glob(f'{mupdf_local}/platform/python/mupdfcpp*.i.cpp'):
             pipcl.log(f'Graal, deleting: {p!r}')
             pipcl.fs_remove(p)
     if PYMUPDF_SETUP_MUPDF_REFCHECK_IF:
-        command += f' --refcheck-if "{PYMUPDF_SETUP_MUPDF_REFCHECK_IF}"'
+        argv += ['--refcheck-if', PYMUPDF_SETUP_MUPDF_REFCHECK_IF]
     if PYMUPDF_SETUP_MUPDF_TRACE_IF:
-        command += f' --trace-if "{PYMUPDF_SETUP_MUPDF_TRACE_IF}"'
+        argv += ['--trace-if', PYMUPDF_SETUP_MUPDF_TRACE_IF]
     if 'p' in PYMUPDF_SETUP_FLAVOUR:
-        command += ' all'
+        argv += ['all']
     else:
-        command += ' m01'    # No need for C++/Python bindings.
-    command += f' && echo {unix_build_dir}:'
-    command += f' && ls -l {unix_build_dir}'
+        argv += ['m01']    # No need for C++/Python bindings.
+    
+    # The variables in `env` are passed only to mupdfwrap.py, whose PWD is
+    # updated to match its working directory as `cd` would have done.
+    run_env = dict(os.environ)
+    run_env.update(env)
+    if 'PWD' in run_env:
+        run_env['PWD'] = mupdf_local
+    
+    # For display only: the equivalent shell command.
+    command = f'cd {shlex.quote(mupdf_local)} &&'
+    for n, v in env.items():
+        command += f' {n}={shlex.quote(v)}'
+    command += f' {shlex.join(argv)}'
+    command += f' && echo {shlex.quote(unix_build_dir + ":")}'
+    command += f' && ls -l {shlex.quote(unix_build_dir)}'
 
     if os.environ.get( 'PYMUPDF_SETUP_MUPDF_REBUILD') == '0':
         log( f'PYMUPDF_SETUP_MUPDF_REBUILD is "0" so not building MuPDF; would have run: {command}')
     else:
         log( f'Building MuPDF by running: {command}')
-        subprocess.run( command, shell=True, check=True)
+        subprocess.run( argv, cwd=mupdf_local, env=run_env, shell=False, check=True)
+        print(f'{unix_build_dir}:', flush=True)
+        subprocess.run( ['ls', '-l', unix_build_dir], cwd=mupdf_local, shell=False, check=True)
         log( f'Finished building mupdf.')
     
     return unix_build_dir
