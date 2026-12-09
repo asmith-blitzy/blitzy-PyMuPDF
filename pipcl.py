@@ -2272,26 +2272,30 @@ def run(
         cwd=None,
         ):
     '''
-    Runs a command using `subprocess.run()`.
+    Runs a command using `subprocess.run()` by default and `subprocess.Popen()`
+    when <prefix> is true.
 
     Args:
         command:
             The command to run, either a string or a list/tuple of strings.
 
-            A string is run through a shell (`shell=True`). Multiple lines in
-            `command` are treated as a single command.
+            A string is run through a shell (`shell=True`). We dedent it with
+            `textwrap.dedent()` before processing its lines:
 
             * If a line starts with `#` it is discarded.
-            * If a line contains ` #`, the trailing text is discarded.
+            * If a line contains ` #`, text from the first ` #` onward is
+              discarded.
+            * Blank lines are discarded and trailing whitespace is stripped.
 
-            When running the command on Windows, newlines are replaced by
-            spaces; otherwise each line is terminated by a backslash character.
+            The retained lines are joined into one command, with a space on
+            native Windows or a space followed by a backslash and newline
+            elsewhere. The join adds no continuation after the final line.
 
             A list or tuple is the program followed by its arguments, one item
             per argument, without the line processing above. Python starts no
             shell (`shell=False`), so a direct executable's arguments are not
-            parsed by a shell. On Windows, a `.bat` or `.cmd` program may
-            still be run through the system shell.
+            parsed by a shell. On native Windows, a `.bat` or `.cmd` program
+            may still be run through the system shell.
 
             A non-string command that is not a list/tuple, or a non-string
             item, raises `TypeError` before logging or running the command.
@@ -2300,39 +2304,82 @@ def run(
         capture:
             If true, we include the command's output in our return value.
         check:
-            If true we raise an exception on error; otherwise we include the
-            command's returncode in our return value.
+            Governs only how we handle the exit status of a command that
+            started. If true, a nonzero status raises
+            `subprocess.CalledProcessError`. If false, we include the exit
+            status in our return value.
+
+            Regardless of <check>, invalid commands still raise `TypeError` or
+            `ValueError` as described under <command>. If either launcher
+            cannot start the program or use <cwd>, an `OSError` subclass such
+            as `FileNotFoundError` or `PermissionError` propagates. Without
+            <prefix>, a timeout still raises `subprocess.TimeoutExpired`.
+            For a string command, Python starts a shell. If the shell cannot
+            find a program, that is not a launcher error; <check> applies
+            only to the shell's final exit status.
         verbose:
-            If true we show the command. For a string command only,
-            `env_extra` items are also shown.
+            `log1()` prints the diagnostic `Running:` message only if this
+            argument is true and pipcl's verbosity level (`verbose()`) is at
+            least 1. That level is initialized from `PIPCL_VERBOSE`, with a
+            default of 1. Each log line is prefixed with the caller's file,
+            line number (if enabled) and function.
+
+            For a string command, the message shows the retained lines and,
+            if <env_extra> is nonempty, a `with:` block listing its items.
+            Only string commands show that block.
+
+            For a list or tuple, it formats argv with
+            `subprocess.list2cmdline(argv)` on native Windows or
+            `shlex.join(argv)` elsewhere. If <cwd> is supplied, it prepends
+            `cd <cwd> && `, with <cwd> decoded using `os.fsdecode()` and
+            quoted the same way. The display is never executed.
         env:
             None or dict to use instead of <os.environ>.
         env_extra:
             None or dict to add to <os.environ> or <env>.
         timeout:
-            If not None, timeout in seconds; passed directly to
-            subprocess.run(). Note that on MacOS subprocess.run() seems to
-            leave processes running if timeout expires.
+            If not None, timeout in seconds, passed to `subprocess.run()`.
+            On expiry it kills and waits for the direct child before raising
+            `subprocess.TimeoutExpired`, regardless of <check>. For a string
+            command, that child is the process started for the shell, even if
+            the shell replaces itself with the final program. Descendants
+            started as separate processes are not killed and can keep
+            running. Must be None with <prefix>.
+        caller:
+            Stack offset for attributing the `Running:` log. The default of 1
+            identifies the function that called `run()`; wrappers can pass a
+            larger offset to attribute the log to their caller.
         prefix:
             String prefix for each line of output.
 
             If true:
-            * We run command with stdout=subprocess.PIPE and
-              stderr=subprocess.STDOUT, repetaedly reading the command's output
-              and writing it to stdout with <prefix>.
+            * We use `subprocess.Popen()` with stdout=subprocess.PIPE and
+              stderr=subprocess.STDOUT, repeatedly reading the command's
+              output and writing it to stdout with <prefix>.
             * We do not support <timeout>, which must be None.
+        encoding:
+            Encoding used to decode output read with <capture> or <prefix>.
+            A nonempty <encoding> or <errors> name enables text mode.
+            In text mode, None (the default) uses the system default text
+            encoding. If both options are None, captured output is bytes.
+            <prefix> requires text mode.
+        errors:
+            Decoding error handler for output read with <capture> or
+            <prefix>. The default is `'backslashreplace'`.
         cwd:
             None or the directory in which to run the command, as accepted by
             `subprocess` (str, bytes or path-like). It is passed unchanged for
-            either form. If supplied for a list/tuple command, it is decoded
-            and quoted in the `cd <cwd> && ` log prefix.
+            either form. If supplied for a list/tuple command and <verbose>
+            is true, it appears in the `Running:` message as described above.
     Returns:
+        When the command starts and exits:
+
         check capture   Return
         --------------------------
           false false   returncode
           false  true   (returncode, output)
-          true  false   None or raise exception
-          true   true   output or raise exception
+          true  false   None or raise CalledProcessError
+          true   true   output or raise CalledProcessError
     '''
     if env is None:
         env = os.environ
@@ -2353,8 +2400,10 @@ def run(
                         f'not {type(arg).__name__}.'
                         )
         if not command2:
-            # Rejected here because subprocess would fail with an IndexError
-            # that does not say the command was empty.
+            # Argv must name a program. On POSIX, subprocess raises
+            # IndexError when it indexes args[0]; native Windows serializes
+            # the list with list2cmdline instead. Raise one explicit error
+            # on every platform before logging or launching.
             raise ValueError('command list/tuple must not be empty.')
         shell = False
     else:
