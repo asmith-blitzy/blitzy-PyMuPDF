@@ -9,8 +9,8 @@ imports and simple assignments such as setup.py's `run` alias of `pipcl.run`,
 and does not follow `getattr()`, `functools.partial()`, new wrapper functions
 or other indirection. It is not a general analyzer.
 
-We also check that the list form of `pipcl.run` passes arguments to a real
-child literally.
+We also check both list launch modes of `pipcl.run` at the subprocess
+boundary and with real children, and verify that a string command uses a shell.
 '''
 
 import ast
@@ -38,9 +38,10 @@ _SHELL_ONLY = frozenset({
 # Modules that may be aliased by assignment, as in `sp = subprocess`.
 _MODULES = frozenset({'subprocess', 'os', 'pipcl'})
 
-_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 # Nodes whose bodies belong to another scope.
-_NESTED = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+_NESTED = (*_FUNCTIONS, ast.ClassDef)
+_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 # Nodes that bind their `.name` without an `ast.Name` node.
 _NAMED = (
         ast.ExceptHandler,
@@ -52,110 +53,231 @@ _NAMED = (
         )
 
 
-def _is_false(expr):
-    return isinstance(expr, ast.Constant) and expr.value is False
-
-
 def _setup_findings(source, filename):
     '''
-    Returns a sorted list of `'<filename>:<line>: <reason>'` strings, one for
-    each call in Python `source` that may launch a shell or whose command
-    is not given as an argv list or tuple.
+    Return sorted, deduplicated `'<filename>:<line>: <reason>'` diagnostics
+    from a bounded AST check. A call can produce more than one diagnostic.
+
+    Runner recognition is limited to known names and supported import and
+    assignment aliases resolved in lexical scope. If a recognized runner is
+    one of several possible identities, the call is reported as ambiguous.
+    The check for a nonliteral `shell=` value applies to every call.
     '''
+    def _is_false(expr):
+        return isinstance(expr, ast.Constant) and expr.value is False
+
     tree = ast.parse(source, filename)
     parents = dict()
     for node in ast.walk(tree):
         for child in ast.iter_child_nodes(node):
             parents[child] = node
 
-    # Names bound to recognized modules and functions, ignoring scopes.
-    aliases = dict()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for a in node.names:
-                if a.asname:
-                    aliases[a.asname] = a.name
-                else:
-                    first = a.name.split('.')[0]
-                    aliases[first] = first
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            for a in node.names:
-                aliases[a.asname or a.name] = f'{node.module}.{a.name}'
-
-    def dotted(expr):
-        if isinstance(expr, ast.Name):
-            return aliases.get(expr.id, expr.id)
-        if isinstance(expr, ast.Attribute):
-            value = dotted(expr.value)
-            return None if value is None else f'{value}.{expr.attr}'
-        return None
-
-    known = _DIRECT | _HELPER | _SHELL_ONLY | _MODULES
-    assigns = [
-            n for n in ast.walk(tree)
-            if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
-            ]
-    # Each pass resolves one more link of a chain such as `r = run`. The bound
-    # on passes ensures termination whatever order the assignments are in.
-    for _ in range(len(assigns) + 1):
-        before = dict(aliases)
-        for n in assigns:
-            d = dotted(n.value)
-            if d in known:
-                aliases[n.targets[0].id] = d
-        if aliases == before:
-            break
-
-    def scope_nodes(scope):
-        # Nodes of `scope`, without the bodies of nested functions, lambdas
-        # and classes.
-        todo = list(ast.iter_child_nodes(scope))
-        while todo:
-            node = todo.pop()
-            yield node
-            if not isinstance(node, _NESTED):
-                todo.extend(ast.iter_child_nodes(node))
-
-    def bound_only_to_displays(name, call):
-        # True if `name` has at least one binding in the scope of `call`, and
-        # every binding is a plain assignment of a list or tuple display.
-        scope = call
-        while not isinstance(scope, (*_SCOPES, ast.Module)):
-            scope = parents[scope]
-        if not isinstance(scope, ast.Module):
-            a = scope.args
-            params = a.posonlyargs + a.args + a.kwonlyargs + [p for p in (a.vararg, a.kwarg) if p]
-            if name in [p.arg for p in params]:
-                return False
-        displays = 0
-        for node in scope_nodes(scope):
-            if isinstance(node, ast.Name):
-                if node.id != name or not isinstance(node.ctx, ast.Store):
+    def scope_of(node):
+        # Definition headers stay in the scope that defines them. A
+        # comprehension opens a scope except for the first generator's iterator.
+        while node is not tree:
+            parent = parents[node]
+            if isinstance(parent, ast.Lambda):
+                if node is parent.body:
+                    return parent
+            elif isinstance(parent, _NESTED) and node in parent.body:
+                return parent
+            elif isinstance(parent, _COMPREHENSIONS):
+                return parent
+            elif isinstance(parent, ast.comprehension) and node is parent.iter:
+                comp = parents[parent]
+                if parent is comp.generators[0]:
+                    node = comp
                     continue
-                parent = parents[node]
-                if isinstance(parent, ast.Assign):
-                    direct = any(t is node for t in parent.targets)
-                else:
-                    direct = isinstance(parent, (ast.AugAssign, ast.AnnAssign)) and parent.target is node
-                if direct and isinstance(parent, ast.AnnAssign) and parent.value is None:
-                    continue    # A bare annotation binds no value.
-                if direct and isinstance(parent.value, (ast.List, ast.Tuple)):
-                    displays += 1
-                else:
-                    return False
-            elif isinstance(node, (ast.Global, ast.Nonlocal)):
-                if name in node.names:
-                    return False
-            elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                if name in [a.asname or a.name.split('.')[0] for a in node.names]:
-                    return False
+            node = parent
+        return tree
+
+    scope_nodes = dict()
+    for node in ast.walk(tree):
+        if node is not tree:
+            # A parameter binds in its function, but its annotation is
+            # evaluated in the enclosing scope like the rest of the header.
+            scope = parents[parents[node]] if isinstance(node, ast.arg) else scope_of(node)
+            scope_nodes.setdefault(scope, []).append(node)
+
+    # Each value binding retains its evaluation scope and a direct assignment
+    # node, imported name, or None for a value the guard does not resolve.
+    local_bindings = dict()
+    local_names = dict()
+    declarations = dict()
+
+    def record_binding(owner, name, scope, value):
+        local_names.setdefault(owner, set()).add(name)
+        local_bindings.setdefault(owner, {}).setdefault(name, []).append((scope, value))
+
+    for scope, nodes in scope_nodes.items():
+        for node in nodes:
+            owner = scope
+            value = None
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                name = node.id
+                target = parents[node]
+                if isinstance(target, ast.Assign) and node in target.targets:
+                    value = target
+                elif isinstance(target, (ast.AugAssign, ast.AnnAssign)) and node is target.target:
+                    if target.value is None:
+                        if target.simple:
+                            local_names.setdefault(scope, set()).add(name)
+                        continue    # A bare annotation binds no value.
+                    value = target
+                elif isinstance(target, ast.NamedExpr):
+                    while isinstance(owner, _COMPREHENSIONS):
+                        owner = scope_of(owner)
+            elif isinstance(node, ast.arg):
+                name = node.arg
             elif isinstance(node, _NAMED):
-                if node.name == name:
-                    return False
+                name = node.name
             elif isinstance(node, ast.MatchMapping):
-                if node.rest == name:
-                    return False
-        return displays > 0
+                name = node.rest
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                declarations.setdefault(scope, {}).update((name, node) for name in node.names)
+                continue
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    if alias.name == '*':
+                        continue
+                    if isinstance(node, ast.Import):
+                        name = alias.asname or alias.name.split('.')[0]
+                        value = alias.name if alias.asname else name
+                    else:
+                        name = alias.asname or alias.name
+                        value = f'{node.module}.{alias.name}' if node.module else None
+                    record_binding(scope, name, scope, value)
+                continue
+            else:
+                continue
+            if name is not None:
+                record_binding(owner, name, scope, value)
+
+    for scope, declared in declarations.items():
+        if scope in local_names:
+            local_names[scope].difference_update(declared)
+
+    def target_scope(scope, name):
+        declaration = declarations.get(scope, {}).get(name)
+        if isinstance(declaration, ast.Global):
+            return tree
+        if isinstance(declaration, ast.Nonlocal):
+            while scope is not tree:
+                scope = scope_of(scope)
+                if isinstance(scope, _FUNCTIONS) and name in local_names.get(scope, ()):
+                    return scope
+            return None
+        return scope
+
+    bindings = dict()
+    for scope, local in local_bindings.items():
+        for name, records in local.items():
+            owner = target_scope(scope, name)
+            if owner is not None:
+                bindings.setdefault(owner, {}).setdefault(name, []).extend(records)
+
+    def lookup_scopes(scope, name):
+        while scope is not tree:
+            owner = target_scope(scope, name)
+            if owner is not scope:
+                yield owner
+                return
+            if name in local_names.get(scope, ()):
+                yield scope
+                if isinstance(scope, ast.ClassDef):
+                    # A class-local name falls back to globals, not to a cell
+                    # in an enclosing function, before its binding runs.
+                    yield tree
+                return
+            # Nested scopes do not inherit the surrounding class namespace.
+            scope = scope_of(scope)
+            while isinstance(scope, ast.ClassDef):
+                scope = scope_of(scope)
+        yield tree
+
+    runners = _DIRECT | _HELPER | _SHELL_ONLY
+    known = runners | _MODULES
+
+    identities_by_binding = dict()
+    assignments = dict()
+    for local in bindings.values():
+        for records in local.values():
+            for binding in records:
+                _, value = binding
+                if isinstance(value, (ast.Assign, ast.AnnAssign)):
+                    identities_by_binding[binding] = assignments.setdefault(binding, set())
+                else:
+                    identities_by_binding[binding] = {value if isinstance(value, str) else None}
+
+    def dotted(expr, scope):
+        attrs = []
+        while isinstance(expr, ast.Attribute):
+            attrs.append(expr.attr)
+            expr = expr.value
+        if not isinstance(expr, ast.Name):
+            return {None}
+
+        name = expr.id
+        identities = set()
+        has_binding = False
+        for owner in lookup_scopes(scope, name):
+            if owner is None:
+                has_binding = True
+                identities.add(None)
+                continue
+            records = bindings.get(owner, {}).get(name, ())
+            if records or name in local_names.get(owner, ()):
+                has_binding = True
+                for binding in records:
+                    identities.update(identities_by_binding[binding])
+        if not has_binding:
+            identities.add(name)
+        if attrs:
+            suffix = '.'.join(reversed(attrs))
+            return {None if d is None else f'{d}.{suffix}' for d in identities}
+        return identities
+
+    def resolve_assignments():
+        changed = True
+        while changed:
+            changed = False
+            for (scope, value), identities in assignments.items():
+                resolved = {d if d in known else None for d in dotted(value.value, scope)}
+                if not resolved <= identities:
+                    identities.update(resolved)
+                    changed = True
+
+    # An assignment can only gain known identities or None at each pass.
+    # Leave unresolved bindings empty until propagation stalls, then propagate
+    # their unknown value too, so a cycle cannot hide an ambiguous use.
+    resolve_assignments()
+    unresolved = [identities for identities in assignments.values() if not identities]
+    if unresolved:
+        for identities in unresolved:
+            identities.add(None)
+        resolve_assignments()
+
+    def bound_only_to_displays(name, scope):
+        # Look through comprehensions unless one binds the command name.
+        # Require direct assignments (including chained, annotated or augmented)
+        # of list or tuple displays in the resulting scope. Bare annotations
+        # bind no value; any module bindings a class suite can fall back to
+        # must also be display assignments.
+        while isinstance(scope, _COMPREHENSIONS):
+            if name in local_names.get(scope, ()):
+                return False
+            scope = scope_of(scope)
+        if name in declarations.get(scope, {}) or name not in bindings.get(scope, {}):
+            return False
+        return all(
+                owner is not None and all(
+                        isinstance(value, (ast.Assign, ast.AugAssign, ast.AnnAssign))
+                        and isinstance(value.value, (ast.List, ast.Tuple))
+                        for _, value in bindings.get(owner, {}).get(name, ())
+                        )
+                for owner in lookup_scopes(scope, name)
+                )
 
     findings = set()
     def add(lineno, reason):
@@ -164,11 +286,21 @@ def _setup_findings(source, filename):
     for call in ast.walk(tree):
         if not isinstance(call, ast.Call):
             continue
-        d = dotted(call.func)
         shell_keywords = [k for k in call.keywords if k.arg == 'shell']
         for k in shell_keywords:
             if not _is_false(k.value):
                 add(k.lineno, 'shell= is not the literal False.')
+
+        scope = scope_of(call)
+        identities = dotted(call.func, scope)
+        if not identities & runners:
+            continue
+        if len(identities) > 1:
+            candidates = ', '.join(sorted(d if d is not None else '<unknown>' for d in identities))
+            add(call.lineno, f'{ast.unparse(call.func)}() is bound to more than one value in its scope'
+                    f' ({candidates}), so the call cannot be examined.')
+            continue
+        d, = identities
         if d in _SHELL_ONLY:
             add(call.lineno, f'{d}() always runs its command through a shell.')
         if d not in _DIRECT and d not in _HELPER:
@@ -187,7 +319,7 @@ def _setup_findings(source, filename):
         elif not commands:
             add(call.lineno, f'{d}() has no command.')
         elif isinstance(commands[0], ast.Name):
-            if not bound_only_to_displays(commands[0].id, call):
+            if not bound_only_to_displays(commands[0].id, scope):
                 add(call.lineno,
                         f'{d}() command {commands[0].id!r} is not bound only to'
                         f' list or tuple displays in its scope.'
@@ -217,7 +349,10 @@ def test_setup_subprocess_no_shell():
     call such as `os.system`, a direct `subprocess` runner without
     `shell=False`, a `pipcl.run` call that is passed `shell=`, and a runner
     whose command is neither a list or tuple display nor a name bound only to
-    such displays. This is a bounded guard; see the module docstring.
+    such displays. Pass the command as the first positional argument or by
+    keyword: `args=` for a direct runner, `command=` for the helper. We report
+    calls that use both forms or neither form, or that use a `*` argument or
+    `**` expansion. See `_setup_findings` for the bounds of the guard.
     '''
     path = f'{root}/setup.py'
     # tests/ is only run from a checkout or an sdist, both of which contain
@@ -229,12 +364,16 @@ def test_setup_subprocess_no_shell():
     assert not findings, '\n'.join(findings)
 
 
-def test_pipcl_run_argv():
+def test_pipcl_run_argv(monkeypatch):
     '''
-    Check that `pipcl.run` runs a list command in a real child without a
-    shell and in `cwd`, both through `subprocess.run()` and, with `prefix`,
-    through `subprocess.Popen()`. Also check that a string command still runs
-    through a shell.
+    Check that the list form of `pipcl.run` delivers argv, `shell` as `False`
+    and `cwd` to `subprocess.run()` in capture mode and to `subprocess.Popen()`
+    with `prefix`. In both modes, a real child reports literal arguments and
+    `cwd`.
+
+    Check that a constant string command delivers `shell` as `True` to
+    `subprocess.run()` and returns the expected output. Print a reason and
+    return on Pyodide, where child processes are not available.
     '''
     if os.environ.get('PYODIDE_ROOT'):
         print('test_pipcl_run_argv(): not running on Pyodide - cannot run child processes.')
@@ -250,10 +389,32 @@ def test_pipcl_run_argv():
     # calls and `run` aliases. The string command below is a constant.
     pipcl_run = pipcl.run
 
-    code = 'import os, sys; print(os.getcwd()); print(repr(sys.argv[1:]))'
-    # A shell would split, expand or reinterpret each of these.
+    launches = []
+    real = pipcl.subprocess
+
+    class SubprocessObserver:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def record(self, launcher, args, kwargs):
+            command = list(args) if isinstance(args, (list, tuple)) else args
+            launches.append((launcher, command, kwargs.get('shell'), kwargs.get('cwd')))
+
+        def run(self, args, *positional, **kwargs):
+            self.record('run', args, kwargs)
+            return real.run(args, *positional, **kwargs)
+
+        def Popen(self, args, *positional, **kwargs):
+            self.record('Popen', args, kwargs)
+            return real.Popen(args, *positional, **kwargs)
+
+    monkeypatch.setattr(pipcl, 'subprocess', SubprocessObserver())
+
+    code = 'import os, sys; print(ascii(os.getcwdb())); print(ascii(sys.argv[1:]))'
+    # Cover a POSIX shell separator, a POSIX expansion and a cmd.exe expansion.
     args = ['a;b', '$HOME', '%PATH%']
     argv = [sys.executable, '-c', code, *args]
+    requested = list(argv)
     cwd = os.path.join(root, 'tests')
     # If a shell expands the sentinels, it can only show inert values.
     env = {'HOME': 'inert-probe-home', 'PATH': 'inert-probe-path'}
@@ -267,15 +428,36 @@ def test_pipcl_run_argv():
         # Keep captured text out of pytest's assertion diagnostics.
         line_count = len(lines)
         assert line_count >= 2, 'Expected cwd and argv on separate lines'
-        reported_cwd = os.path.normcase(os.path.realpath(lines[-2]))
-        expected_cwd = os.path.normcase(os.path.realpath(cwd))
-        cwd_matches = reported_cwd == expected_cwd
+        try:
+            reported_cwd = ast.literal_eval(lines[-2])
+            reported_args = ast.literal_eval(lines[-1])
+        except (ValueError, SyntaxError):
+            raise AssertionError('Expected cwd and argv as Python literals') from None
+        expected_cwd = os.path.normcase(os.path.realpath(os.fsencode(cwd)))
+        cwd_matches = (
+                isinstance(reported_cwd, bytes)
+                and os.path.normcase(os.path.realpath(reported_cwd)) == expected_cwd
+                )
         assert cwd_matches, f'Expected cwd {cwd!r}'
-        args_match = lines[-1] == repr(args)
+        args_match = reported_args == args
         assert args_match, f'Expected argv {args!r}'
 
+    # Start from root so a child that inherits cwd cannot report the target.
+    monkeypatch.chdir(root)
     check(pipcl_run(argv, cwd=cwd, capture=1, env=env))
     check(pipcl_run(argv, cwd=cwd, capture=1, prefix='argv: ', env=env))
 
-    out = pipcl_run('echo one && echo two', capture=1)
-    assert out.split() == ['one', 'two'], out
+    command = 'echo one && echo two'
+    out = pipcl_run(command, capture=1)
+    output_matches = out.split() == ['one', 'two']
+    assert output_matches, 'Expected string command output: one, two'
+
+    expected = [
+            ('run', requested, False, cwd),
+            ('Popen', requested, False, cwd),
+            ('run', command, True, None),
+            ]
+    launches_match = argv == requested and launches == expected and all(
+            actual[2] is wanted[2] for actual, wanted in zip(launches, expected)
+            )
+    assert launches_match, f'Expected unchanged argv and subprocess launches {expected!r}'
