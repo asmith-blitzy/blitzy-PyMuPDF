@@ -2269,21 +2269,31 @@ def run(
         prefix=None,
         encoding=None,  # System default.
         errors='backslashreplace',
+        cwd=None,
         ):
     '''
     Runs a command using `subprocess.run()`.
 
     Args:
         command:
-            A string, the command to run.
+            The command to run, either a string or a list/tuple of strings.
 
-            Multiple lines in `command` are treated as a single command.
+            A string is run through a shell (`shell=True`). Multiple lines in
+            `command` are treated as a single command.
 
             * If a line starts with `#` it is discarded.
             * If a line contains ` #`, the trailing text is discarded.
 
             When running the command on Windows, newlines are replaced by
             spaces; otherwise each line is terminated by a backslash character.
+
+            A list or tuple is the program followed by its arguments, one item
+            per argument. It is run directly with `shell=False`, so nothing is
+            parsed by a shell, and the line processing above is not applied.
+
+            We raise `TypeError` for any other type of `command` or for a
+            list/tuple containing a non-string, and `ValueError` for an empty
+            list/tuple, before running anything.
         capture:
             If true, we include the command's output in our return value.
         check:
@@ -2307,6 +2317,11 @@ def run(
               stderr=subprocess.STDOUT, repetaedly reading the command's output
               and writing it to stdout with <prefix>.
             * We do not support <timeout>, which must be None.
+        cwd:
+            None or the directory in which to run the command; passed directly
+            to `subprocess`. Applies to both forms of `command`. For a
+            list/tuple `command`, the logged command is shown prefixed with
+            `cd <cwd> && `.
     Returns:
         check capture   Return
         --------------------------
@@ -2321,7 +2336,32 @@ def run(
             env = env.copy()
     if env_extra:
         env.update(env_extra)
-    lines = _command_lines( command)
+    if isinstance(command, str):
+        shell = True
+        lines = _command_lines( command)
+    elif isinstance(command, (list, tuple)):
+        for arg in command:
+            if not isinstance(arg, str):
+                raise TypeError(f'command list/tuple items must be str, not {type(arg).__name__}: {arg!r}')
+        if not command:
+            # Rejected here because subprocess would fail with an IndexError
+            # that does not say the command was empty.
+            raise ValueError('command list/tuple must not be empty.')
+        shell = False
+        command2 = list(command)
+        # Display only; quoted for this platform's shell so the logged text can
+        # be copied, but it is never executed.
+        if windows():
+            display = subprocess.list2cmdline(command2)
+            if cwd is not None:
+                display = f'cd {subprocess.list2cmdline([cwd])} && {display}'
+        else:
+            display = shlex.join(command2)
+            if cwd is not None:
+                display = f'cd {shlex.quote(cwd)} && {display}'
+        lines = [display]
+    else:
+        raise TypeError(f'command must be a str or a list/tuple of str, not {type(command).__name__}: {command!r}')
     if verbose:
         text = f'Running:'
         nl = '\n    '
@@ -2331,19 +2371,21 @@ def run(
             for k in sorted(env_extra.keys()):
                 text += f'    {k}={shlex.quote(env_extra[k])}\n'
         log1(text, caller=caller+1)
-    sep = ' ' if windows() else ' \\\n'
-    command2 = sep.join( lines)
+    if shell:
+        sep = ' ' if windows() else ' \\\n'
+        command2 = sep.join( lines)
     
     if prefix:
         assert not timeout, f'Timeout not supported with prefix.'
         child = subprocess.Popen(
                 command2,
-                shell=True,
+                shell=shell,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 encoding=encoding,
                 errors=errors,
                 env=env,
+                cwd=cwd,
                 )
         if capture:
             capture_text = ''
@@ -2379,7 +2421,7 @@ def run(
     else:
         cp = subprocess.run(
                 command2,
-                shell=True,
+                shell=shell,
                 stdout=subprocess.PIPE if capture else None,
                 stderr=subprocess.STDOUT if capture else None,
                 check=check,
@@ -2387,6 +2429,7 @@ def run(
                 errors=errors,
                 env=env,
                 timeout=timeout,
+                cwd=cwd,
                 )
     if check:
         return cp.stdout if capture else None
