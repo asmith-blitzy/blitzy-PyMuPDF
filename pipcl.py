@@ -2327,8 +2327,11 @@ def run(
             For a list or tuple, it omits that block and formats argv with
             `subprocess.list2cmdline(argv)` on native Windows or
             `shlex.join(argv)` elsewhere. If <cwd> is supplied, it prepends
-            `cd <cwd> && `, with <cwd> decoded using `os.fsdecode()` and
-            quoted the same way. The display is never executed.
+            `cd <cwd> && `. It decodes <cwd> with `os.fsdecode()` and uses
+            backslash escapes for characters UTF-8 cannot encode (e.g.
+            `\\udcff` for a lone surrogate from an undecodable byte). This
+            avoids encoding errors from those characters on strict stdout.
+            It then quotes <cwd> the same way. The display is never executed.
         env:
             None or dict to use instead of <os.environ>.
         env_extra:
@@ -2410,15 +2413,22 @@ def run(
         else:
             # Diagnostic text uses this platform's argument quoting. It is
             # not a command to paste into a shell and is never executed.
+            if cwd is not None:
+                # Display only: escape lone surrogates from undecodable bytes
+                # so they do not cause encoding errors on strict stdout.
+                cwd_text = (
+                    str.encode(os.fsdecode(cwd), 'utf-8', 'backslashreplace')
+                    .decode('utf-8')
+                )
             if windows():
                 display = subprocess.list2cmdline(command2)
                 if cwd is not None:
-                    cwd_text = subprocess.list2cmdline([os.fsdecode(cwd)])
+                    cwd_text = subprocess.list2cmdline([cwd_text])
                     display = f'cd {cwd_text} && {display}'
             else:
                 display = shlex.join(command2)
                 if cwd is not None:
-                    cwd_text = shlex.quote(os.fsdecode(cwd))
+                    cwd_text = shlex.quote(cwd_text)
                     display = f'cd {cwd_text} && {display}'
             text += f' {display}'
         if shell and env_extra:
