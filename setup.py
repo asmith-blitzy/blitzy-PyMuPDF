@@ -315,18 +315,11 @@ def _swig_program(value):
     Returns the executable name or path for the SWIG version probe.
 
     Removes one matching pair of enclosing single or double quotes without
-    splitting `value` into words. The dequoted value is returned unchanged on
-    Cygwin and all other platforms except native Windows.
-
-    On native Windows, accepts only `.exe` (case-insensitive) and appends
-    `.exe` if there is no extension. A value with a directory part names the
-    file directly. A bare name is looked up only in `PATH`, in order, removing
-    one matching pair of enclosing quotes from each entry and skipping empty
-    entries. Relative paths and relative `PATH` entries resolve from the
-    build's current directory, but there is no implicit current-directory
-    search for a bare name and `PATHEXT` is not used. Returns the absolute
-    path of the first existing file. Raises an exception for other extensions
-    or if no file is found.
+    splitting `value` into words. On Cygwin and other platforms except
+    native Windows, returns the dequoted value unchanged. On native Windows,
+    returns the absolute `.exe` path selected as described for
+    `PYMUPDF_SETUP_SWIG` in the module docstring, or raises before the probe
+    launches if given a non-`.exe` extension or if no file is found.
     '''
     if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
         value = value[1:-1]
@@ -479,9 +472,9 @@ def git_info( directory):
     except OSError as e:
         log(f'git_info(): failed to run git in directory={directory!r}: {e}')
     else:
-        # Equivalent to `git show --pretty=oneline | head -n 1 && git diff`:
-        # only `git diff`'s status counts, and we use the first line of `git
-        # show` including its newline.
+        # Only `git diff`'s exit status gates parsing; `git show`'s is ignored.
+        # The first line of `git show` keeps its newline to separate the
+        # subject (`comment`) from the diff.
         if diff_cp.returncode == 0:
             first, nl, _ = show_cp.stdout.partition('\n')
             text = first + nl + diff_cp.stdout
@@ -596,8 +589,6 @@ def get_mupdf_internal(out, location=None, local_tgz=None):
         except OSError as e:
             lines = [str(e)]
         else:
-            # First line of stdout, as `head -n 1` would show, then any
-            # diagnostics.
             lines = cp.stdout.splitlines()[:1] + cp.stderr.splitlines()
         for line in lines:
             print(f'mupdf git id: {line}', flush=True)
@@ -876,15 +867,7 @@ def build():
     text += f'pymupdf_git_branch = {branch!r}\n'
     text += f'swig_version = {swig_version!r}\n'
     text += f'swig_version_tuple = {swig_version_tuple!r}\n'
-    summary = text
-    if pipcl.windows() and diff:
-        # Keep the patch in the wheel, not in native Windows build logs.
-        summary = '\n'.join(
-            f'pymupdf_git_diff = <{len(diff)} characters, not shown>'
-            if line.startswith('pymupdf_git_diff = ') else line
-            for line in text.split('\n')
-        )
-    log(f'_build.py is:\n{textwrap.indent(summary, "    ")}')
+    log(f'_build.py is:\n{textwrap.indent(text, "    ")}')
     add('p', text.encode(), f'{to_dir}/_build.py')
     
     # Add single README file.

@@ -1,13 +1,12 @@
 '''
-Regression tests for the fix of OS command injection (CWE-78) in setup.py.
+Regression checks for shell-free command launches in setup.py.
 
 setup.py must launch every command it composes as an argv list or tuple,
 without a shell: direct `subprocess` runners pass `shell=False`, `pipcl.run`
 is given a list or tuple, and no shell-only function such as `os.system` is
-called. The guard is bounded: it recognizes these calls by name, through
-imports and simple assignments such as setup.py's `run` alias of `pipcl.run`,
-and does not follow `getattr()`, `functools.partial()`, new wrapper functions
-or other indirection. It is not a general analyzer.
+called. The guard recognizes these calls by name through imports and simple
+assignments such as setup.py's `run` alias of `pipcl.run`. It does not follow
+`getattr()`, `functools.partial()`, wrapper functions, or other indirection.
 
 We also check both list launch modes of `pipcl.run` at the subprocess
 boundary and with real children, and verify that a string command uses a shell.
@@ -61,7 +60,7 @@ def _setup_findings(source, filename):
     Runner recognition is limited to known names and supported import and
     assignment aliases resolved in lexical scope. If a recognized runner is
     one of several possible identities, the call is reported as ambiguous.
-    The check for a nonliteral `shell=` value applies to every call.
+    The check that every `shell=` is the literal `False` applies to every call.
     '''
     def _is_false(expr):
         return isinstance(expr, ast.Constant) and expr.value is False
@@ -73,8 +72,8 @@ def _setup_findings(source, filename):
             parents[child] = node
 
     def scope_of(node):
-        # Definition headers stay in the scope that defines them. A
-        # comprehension opens a scope except for the first generator's iterator.
+        # Definition headers and the first comprehension iterable expression
+        # stay in the enclosing scope; the rest of a comprehension has its own.
         while node is not tree:
             parent = parents[node]
             if isinstance(parent, ast.Lambda):
@@ -95,8 +94,8 @@ def _setup_findings(source, filename):
     scope_nodes = dict()
     for node in ast.walk(tree):
         if node is not tree:
-            # A parameter binds in its function, but its annotation is
-            # evaluated in the enclosing scope like the rest of the header.
+            # A parameter name belongs to its function; its annotation is
+            # header syntax and stays in the enclosing scope.
             scope = parents[parents[node]] if isinstance(node, ast.arg) else scope_of(node)
             scope_nodes.setdefault(scope, []).append(node)
 
@@ -306,8 +305,6 @@ def _setup_findings(source, filename):
         if d not in _DIRECT and d not in _HELPER:
             continue
 
-        # The command is the first positional argument, or the keyword that
-        # names the same parameter.
         command_keyword = 'args' if d in _DIRECT else 'command'
         commands = call.args[:1] + [k.value for k in call.keywords if k.arg == command_keyword]
         if any(isinstance(a, ast.Starred) for a in call.args):
@@ -410,27 +407,34 @@ def test_pipcl_run_argv(monkeypatch):
 
     monkeypatch.setattr(pipcl, 'subprocess', SubprocessObserver())
 
-    code = 'import os, sys; print(ascii(os.getcwdb())); print(ascii(sys.argv[1:]))'
+    # Write marked records directly to fd 1 so inherited settings cannot
+    # change their encoding or buffering.
+    code = (
+            'import os, sys; os.write(1, '
+            'b"\\npipcl-probe-cwd %a\\npipcl-probe-argv %a\\n"'
+            ' % (os.getcwdb(), sys.argv[1:]))'
+            )
     # Cover a POSIX shell separator, a POSIX expansion and a cmd.exe expansion.
     args = ['a;b', '$HOME', '%PATH%']
     argv = [sys.executable, '-c', code, *args]
     requested = list(argv)
     cwd = os.path.join(root, 'tests')
     # If a shell expands the sentinels, it can only show inert values.
-    env = {'HOME': 'inert-probe-home', 'PATH': 'inert-probe-path'}
-    if os.name == 'nt' and 'SYSTEMROOT' in os.environ:
-        env['SYSTEMROOT'] = os.environ['SYSTEMROOT']
+    env = dict(os.environ, HOME='inert-probe-home', PATH='inert-probe-path')
 
     def check(out):
-        # The child's buffered stdout comes last; anything merged in earlier
-        # from stderr is ignored.
+        # Find the probe's marked records anywhere in the merged output.
         lines = out.splitlines()
+        cwd_marker = 'pipcl-probe-cwd '
+        argv_marker = 'pipcl-probe-argv '
+        cwd_lines = [line for line in lines if line.startswith(cwd_marker)]
+        argv_lines = [line for line in lines if line.startswith(argv_marker)]
         # Keep captured text out of pytest's assertion diagnostics.
-        line_count = len(lines)
-        assert line_count >= 2, 'Expected cwd and argv on separate lines'
+        records_match = len(cwd_lines) == len(argv_lines) == 1
+        assert records_match, 'Expected one cwd record and one argv record'
         try:
-            reported_cwd = ast.literal_eval(lines[-2])
-            reported_args = ast.literal_eval(lines[-1])
+            reported_cwd = ast.literal_eval(cwd_lines[0][len(cwd_marker):])
+            reported_args = ast.literal_eval(argv_lines[0][len(argv_marker):])
         except (ValueError, SyntaxError):
             raise AssertionError('Expected cwd and argv as Python literals') from None
         expected_cwd = os.path.normcase(os.path.realpath(os.fsencode(cwd)))
