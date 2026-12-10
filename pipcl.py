@@ -2269,51 +2269,114 @@ def run(
         prefix=None,
         encoding=None,  # System default.
         errors='backslashreplace',
+        cwd=None,
         ):
     '''
-    Runs a command using `subprocess.run()`.
+    Runs a command using `subprocess.run()` by default and `subprocess.Popen()`
+    when <prefix> is true.
 
     Args:
         command:
-            A string, the command to run.
+            The command to run, either a string or a list/tuple of strings.
 
-            Multiple lines in `command` are treated as a single command.
+            A string is run through a shell (`shell=True`). We dedent it with
+            `textwrap.dedent()` before processing its lines:
 
             * If a line starts with `#` it is discarded.
-            * If a line contains ` #`, the trailing text is discarded.
+            * If a line contains ` #`, text from the first ` #` onward is
+              discarded.
+            * Blank lines are discarded and trailing whitespace is stripped.
 
-            When running the command on Windows, newlines are replaced by
-            spaces; otherwise each line is terminated by a backslash character.
+            The retained lines are joined into one command, with a space on
+            native Windows or a space followed by a backslash and newline
+            elsewhere. The join adds no continuation after the final line.
+
+            A list or tuple is the program followed by its arguments, one item
+            per argument, without the line processing above. Python starts no
+            shell (`shell=False`), so a direct executable's arguments are not
+            parsed by a shell. On native Windows, a `.bat` or `.cmd` program
+            may still be run through the system shell.
+
+            A non-string command that is not a list/tuple, or a non-string
+            item, raises `TypeError` before logging or running the command.
+            The error reports the invalid type and, for an item, its index.
+            An empty list/tuple raises `ValueError` before logging or running.
         capture:
             If true, we include the command's output in our return value.
         check:
-            If true we raise an exception on error; otherwise we include the
-            command's returncode in our return value.
+            Governs only how we handle the exit status of a command that
+            started. If true, a nonzero status raises
+            `subprocess.CalledProcessError`. If false, we include the exit
+            status in our return value.
+
+            If either launcher cannot start the program or use <cwd>, an
+            `OSError` subclass such as `FileNotFoundError` or
+            `PermissionError` propagates. If the shell cannot find a program
+            in a string command, that is not a launcher error; <check>
+            applies only to the shell's final exit status.
         verbose:
-            If true we show the command.
+            `log1()` prints the diagnostic `Running:` message only if this
+            argument is true and pipcl's verbosity level (`verbose()`) is at
+            least 1. That level is initialized from `PIPCL_VERBOSE`, with a
+            default of 1. Each log line is prefixed with the caller's file,
+            line number (if enabled) and function.
+
+            For a string command, the message shows the retained lines and,
+            if <env_extra> is nonempty, a `with:` block listing its items.
+
+            For a list or tuple, it omits that block and quotes argv for
+            display with `subprocess.list2cmdline(argv)` on native Windows or
+            `shlex.join(argv)` elsewhere. If <cwd> is supplied, it prepends
+            `cd <quoted cwd> && `, decoding <cwd> with `os.fsdecode()` before
+            quoting it the same way. The message uses backslash escapes only
+            for characters stdout's encoding (UTF-8 if unavailable) cannot
+            encode, e.g. `\\udcff` for a lone surrogate from an undecodable
+            byte. The display is never executed.
         env:
             None or dict to use instead of <os.environ>.
         env_extra:
             None or dict to add to <os.environ> or <env>.
         timeout:
-            If not None, timeout in seconds; passed directly to
-            subprocess.run(). Note that on MacOS subprocess.run() seems to
-            leave processes running if timeout expires.
+            If not None, timeout in seconds, passed to `subprocess.run()`.
+            On expiry it kills and waits for the direct child before raising
+            `subprocess.TimeoutExpired`, regardless of <check>. For a string
+            command, that child is the process started for the shell, even if
+            the shell replaces itself with the final program. Descendants
+            started as separate processes are not killed and can keep
+            running. Must be None with <prefix>.
+        caller:
+            Stack offset for attributing the `Running:` log. The default of 1
+            identifies the function that called `run()`; wrappers can pass a
+            larger offset to attribute the log to their caller.
         prefix:
             String prefix for each line of output.
 
-            If true:
-            * We run command with stdout=subprocess.PIPE and
-              stderr=subprocess.STDOUT, repetaedly reading the command's output
-              and writing it to stdout with <prefix>.
-            * We do not support <timeout>, which must be None.
+            If true, we use `subprocess.Popen()` with stdout=subprocess.PIPE
+            and stderr=subprocess.STDOUT, repeatedly reading the command's
+            output and writing it to stdout with <prefix>.
+        encoding:
+            Encoding used to decode output read with <capture> or <prefix>.
+            A nonempty <encoding> or <errors> name enables text mode.
+            In text mode, None (the default) uses the system default text
+            encoding. If both options are None, captured output is bytes.
+            <prefix> requires text mode.
+        errors:
+            Decoding error handler for output read with <capture> or
+            <prefix>. The default is `'backslashreplace'`.
+        cwd:
+            None or the directory in which to run the command, as accepted by
+            `subprocess` (str, bytes or path-like). It is passed unchanged for
+            either form. If supplied for a list/tuple command and <verbose>
+            is true, it appears in the `Running:` message as described above.
     Returns:
+        When the command starts and exits:
+
         check capture   Return
         --------------------------
           false false   returncode
           false  true   (returncode, output)
-          true  false   None or raise exception
-          true   true   output or raise exception
+          true  false   None or raise CalledProcessError
+          true   true   output or raise CalledProcessError
     '''
     if env is None:
         env = os.environ
@@ -2321,29 +2384,86 @@ def run(
             env = env.copy()
     if env_extra:
         env.update(env_extra)
-    lines = _command_lines( command)
+    if isinstance(command, str):
+        shell = True
+        lines = _command_lines( command)
+    elif isinstance(command, (list, tuple)):
+        # Validate the same snapshot we display and run.
+        command2 = list(command)
+        for i, arg in enumerate(command2):
+            if not isinstance(arg, str):
+                raise TypeError(
+                        f'command list/tuple item {i} must be str, '
+                        f'not {type(arg).__name__}.'
+                        )
+        if not command2:
+            # Reject missing program names consistently across platforms.
+            raise ValueError('command list/tuple must not be empty.')
+        shell = False
+    else:
+        raise TypeError(
+                'command must be a str or a list/tuple of str, '
+                f'not {type(command).__name__}.'
+                )
     if verbose:
         text = f'Running:'
-        nl = '\n    '
-        text += f' {nl.join(lines)}'
-        if env_extra:
+        if shell:
+            nl = '\n    '
+            text += f' {nl.join(lines)}'
+        else:
+            # Diagnostic text uses this platform's argument quoting. It is
+            # not a command to paste into a shell and is never executed.
+            if windows():
+                display = subprocess.list2cmdline(command2)
+                if cwd is not None:
+                    cwd_text = subprocess.list2cmdline([os.fsdecode(cwd)])
+                    display = f'cd {cwd_text} && {display}'
+            else:
+                display = shlex.join(command2)
+                if cwd is not None:
+                    cwd_text = shlex.quote(os.fsdecode(cwd))
+                    display = f'cd {cwd_text} && {display}'
+            text += f' {display}'
+            enc = getattr(getattr(sys, 'stdout', None), 'encoding', None)
+            if not isinstance(enc, str) or not enc:
+                enc = 'utf-8'
+            pieces = []
+            while True:
+                try:
+                    str.encode(text, enc)
+                except UnicodeEncodeError as e:
+                    pieces.append(text[:e.start])
+                    part = text[e.start:e.end]
+                    escaped = str.encode(part, 'ascii', 'backslashreplace')
+                    pieces.append(escaped.decode('ascii'))
+                    text = text[e.end:]
+                except LookupError:
+                    enc = 'utf-8'
+                else:
+                    if pieces:
+                        pieces.append(text)
+                        text = ''.join(pieces)
+                    break
+        if shell and env_extra:
             text += f'\nwith:\n'
             for k in sorted(env_extra.keys()):
                 text += f'    {k}={shlex.quote(env_extra[k])}\n'
         log1(text, caller=caller+1)
-    sep = ' ' if windows() else ' \\\n'
-    command2 = sep.join( lines)
+    if shell:
+        sep = ' ' if windows() else ' \\\n'
+        command2 = sep.join( lines)
     
     if prefix:
         assert not timeout, f'Timeout not supported with prefix.'
         child = subprocess.Popen(
                 command2,
-                shell=True,
+                shell=shell,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 encoding=encoding,
                 errors=errors,
                 env=env,
+                cwd=cwd,
                 )
         if capture:
             capture_text = ''
@@ -2379,7 +2499,7 @@ def run(
     else:
         cp = subprocess.run(
                 command2,
-                shell=True,
+                shell=shell,
                 stdout=subprocess.PIPE if capture else None,
                 stderr=subprocess.STDOUT if capture else None,
                 check=check,
@@ -2387,6 +2507,7 @@ def run(
                 errors=errors,
                 env=env,
                 timeout=timeout,
+                cwd=cwd,
                 )
     if check:
         return cp.stdout if capture else None
