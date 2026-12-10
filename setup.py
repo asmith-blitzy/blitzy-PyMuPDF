@@ -310,6 +310,33 @@ def _command_text(argv):
     return shlex.join(argv)
 
 
+def _display_text(text):
+    '''
+    For display only, backslash-escape characters stdout cannot encode and
+    leave the rest unchanged.
+    '''
+    enc = getattr(getattr(sys, 'stdout', None), 'encoding', None)
+    if not isinstance(enc, str) or not enc:
+        enc = 'utf-8'
+    pieces = []
+    while True:
+        try:
+            str.encode(text, enc)
+        except UnicodeEncodeError as e:
+            pieces.append(text[:e.start])
+            part = text[e.start:e.end]
+            escaped = str.encode(part, 'ascii', 'backslashreplace')
+            pieces.append(escaped.decode('ascii'))
+            text = text[e.end:]
+        except LookupError:
+            enc = 'utf-8'
+        else:
+            if not pieces:
+                return text
+            pieces.append(text)
+            return ''.join(pieces)
+
+
 def _swig_program(value):
     '''
     Returns the executable name or path for the SWIG version probe.
@@ -353,7 +380,8 @@ def _swig_program(value):
 
 def _git_get_branch( directory):
     argv = ['git', 'branch', '--show-current']
-    log( f'Running: cd {_command_text([os.fsdecode(directory)])} && {_command_text(argv)}')
+    cwd_text = _command_text([os.fsdecode(directory)])
+    log(_display_text(f'Running: cd {cwd_text} && {_command_text(argv)}'))
     try:
         p = subprocess.run(
                 argv,
@@ -975,7 +1003,8 @@ def build_mupdf_windows(
     argv += ['--devenv', devenv]
     argv += ['all']
     # For display only.
-    command = f'cd {_command_text([os.fsdecode(mupdf_local)])} && {_command_text(argv)}'
+    cwd_text = _command_text([os.fsdecode(mupdf_local)])
+    command = _display_text(f'cd {cwd_text} && {_command_text(argv)}')
     # On Cygwin, keep the wrapper's inherited PWD in sync as cd would.
     run_env = None
     if platform.system().startswith('CYGWIN'):
@@ -1180,13 +1209,14 @@ def build_mupdf_unix(
     command += f' {shlex.join(argv)}'
     command += f' && echo {shlex.quote(unix_build_dir + ":")}'
     command += f' && ls -l {shlex.quote(unix_build_dir)}'
+    command = _display_text(command)
 
     if os.environ.get( 'PYMUPDF_SETUP_MUPDF_REBUILD') == '0':
         log( f'PYMUPDF_SETUP_MUPDF_REBUILD is "0" so not building MuPDF; would have run: {command}')
     else:
         log( f'Building MuPDF by running: {command}')
         subprocess.run( argv, cwd=mupdf_local, env=run_env, shell=False, check=True)
-        print(f'{unix_build_dir}:', flush=True)
+        print(_display_text(f'{unix_build_dir}:'), flush=True)
         subprocess.run( ['ls', '-l', unix_build_dir], cwd=mupdf_local, shell=False, check=True)
         log( f'Finished building mupdf.')
     

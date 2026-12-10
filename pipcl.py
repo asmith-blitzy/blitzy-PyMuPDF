@@ -2324,14 +2324,14 @@ def run(
             For a string command, the message shows the retained lines and,
             if <env_extra> is nonempty, a `with:` block listing its items.
 
-            For a list or tuple, it omits that block and formats argv with
-            `subprocess.list2cmdline(argv)` on native Windows or
+            For a list or tuple, it omits that block and quotes argv for
+            display with `subprocess.list2cmdline(argv)` on native Windows or
             `shlex.join(argv)` elsewhere. If <cwd> is supplied, it prepends
-            `cd <cwd> && `. It decodes <cwd> with `os.fsdecode()` and uses
-            backslash escapes for characters UTF-8 cannot encode (e.g.
-            `\\udcff` for a lone surrogate from an undecodable byte). This
-            avoids encoding errors from those characters on strict stdout.
-            It then quotes <cwd> the same way. The display is never executed.
+            `cd <quoted cwd> && `, decoding <cwd> with `os.fsdecode()` before
+            quoting it the same way. The message uses backslash escapes only
+            for characters stdout's encoding (UTF-8 if unavailable) cannot
+            encode, e.g. `\\udcff` for a lone surrogate from an undecodable
+            byte. The display is never executed.
         env:
             None or dict to use instead of <os.environ>.
         env_extra:
@@ -2413,24 +2413,37 @@ def run(
         else:
             # Diagnostic text uses this platform's argument quoting. It is
             # not a command to paste into a shell and is never executed.
-            if cwd is not None:
-                # Display only: escape lone surrogates from undecodable bytes
-                # so they do not cause encoding errors on strict stdout.
-                cwd_text = (
-                    str.encode(os.fsdecode(cwd), 'utf-8', 'backslashreplace')
-                    .decode('utf-8')
-                )
             if windows():
                 display = subprocess.list2cmdline(command2)
                 if cwd is not None:
-                    cwd_text = subprocess.list2cmdline([cwd_text])
+                    cwd_text = subprocess.list2cmdline([os.fsdecode(cwd)])
                     display = f'cd {cwd_text} && {display}'
             else:
                 display = shlex.join(command2)
                 if cwd is not None:
-                    cwd_text = shlex.quote(cwd_text)
+                    cwd_text = shlex.quote(os.fsdecode(cwd))
                     display = f'cd {cwd_text} && {display}'
             text += f' {display}'
+            enc = getattr(getattr(sys, 'stdout', None), 'encoding', None)
+            if not isinstance(enc, str) or not enc:
+                enc = 'utf-8'
+            pieces = []
+            while True:
+                try:
+                    str.encode(text, enc)
+                except UnicodeEncodeError as e:
+                    pieces.append(text[:e.start])
+                    part = text[e.start:e.end]
+                    escaped = str.encode(part, 'ascii', 'backslashreplace')
+                    pieces.append(escaped.decode('ascii'))
+                    text = text[e.end:]
+                except LookupError:
+                    enc = 'utf-8'
+                else:
+                    if pieces:
+                        pieces.append(text)
+                        text = ''.join(pieces)
+                    break
         if shell and env_extra:
             text += f'\nwith:\n'
             for k in sorted(env_extra.keys()):

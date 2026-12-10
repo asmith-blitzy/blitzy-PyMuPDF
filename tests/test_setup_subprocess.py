@@ -361,12 +361,13 @@ def test_setup_subprocess_no_shell():
     assert not findings, '\n'.join(findings)
 
 
-def test_pipcl_run_argv(monkeypatch):
+def test_pipcl_run_argv(monkeypatch, tmp_path):
     '''
     Check that the list form of `pipcl.run` delivers argv, `shell` as `False`
     and `cwd` to `subprocess.run()` in capture mode and to `subprocess.Popen()`
     with `prefix`. In both modes, a real child reports literal arguments and
-    `cwd`.
+    `cwd`. With strict UTF-8 and raw_unicode_escape stdout, logging shows a
+    surrogate escape and a literal backslash without changing either argument.
 
     Check that a constant string command delivers `shell` as `True` to
     `subprocess.run()` and returns the expected output. Print a reason and
@@ -422,7 +423,7 @@ def test_pipcl_run_argv(monkeypatch):
     # If a shell expands the sentinels, it can only show inert values.
     env = dict(os.environ, HOME='inert-probe-home', PATH='inert-probe-path')
 
-    def check(out):
+    def check(out, expected_args):
         # Find the probe's marked records anywhere in the merged output.
         lines = out.splitlines()
         cwd_marker = 'pipcl-probe-cwd '
@@ -443,13 +444,36 @@ def test_pipcl_run_argv(monkeypatch):
                 and os.path.normcase(os.path.realpath(reported_cwd)) == expected_cwd
                 )
         assert cwd_matches, f'Expected cwd {cwd!r}'
-        args_match = reported_args == args
-        assert args_match, f'Expected argv {args!r}'
+        args_match = reported_args == expected_args
+        assert args_match, f'Expected argv {expected_args!r}'
 
     # Start from root so a child that inherits cwd cannot report the target.
     monkeypatch.chdir(root)
-    check(pipcl_run(argv, cwd=cwd, capture=1, env=env))
-    check(pipcl_run(argv, cwd=cwd, capture=1, prefix='argv: ', env=env))
+    check(pipcl_run(argv, cwd=cwd, capture=1, env=env), args)
+    check(pipcl_run(argv, cwd=cwd, capture=1, prefix='argv: ', env=env), args)
+
+    strict_args = [*args, 'leaf-\udcff', r'leaf-\users']
+    strict_argv = [sys.executable, '-c', code, *strict_args]
+    strict_requested = list(strict_argv)
+    encodings = ('utf-8', 'raw_unicode_escape')
+    for encoding in encodings:
+        log_path = tmp_path / f'{encoding}.txt'
+        with open(log_path, 'w', encoding=encoding, errors='strict') as stream:
+            with monkeypatch.context() as m:
+                m.setattr(sys, 'stdout', stream)
+                m.setattr(pipcl, 'g_verbose', 1)
+                for options in ({'verbose': 0}, {}):
+                    out = pipcl_run(
+                            strict_argv, cwd=cwd, capture=1, env=env, **options
+                            )
+                    check(out, strict_args)
+        with open(log_path, encoding='latin-1') as stream:
+            shown = any(
+                    'Running:' in line
+                    and r'leaf-\udcff' in line and r'leaf-\users' in line
+                    for line in stream
+                    )
+        assert shown, f'Expected both arguments in Running: log for {encoding}'
 
     command = 'echo one && echo two'
     out = pipcl_run(command, capture=1)
@@ -459,9 +483,11 @@ def test_pipcl_run_argv(monkeypatch):
     expected = [
             ('run', requested, False, cwd),
             ('Popen', requested, False, cwd),
+            *[('run', strict_requested, False, cwd)] * (2 * len(encodings)),
             ('run', command, True, None),
             ]
-    launches_match = argv == requested and launches == expected and all(
+    argv_unchanged = argv == requested and strict_argv == strict_requested
+    launches_match = argv_unchanged and launches == expected and all(
             actual[2] is wanted[2] for actual, wanted in zip(launches, expected)
             )
     assert launches_match, f'Expected unchanged argv and subprocess launches {expected!r}'
